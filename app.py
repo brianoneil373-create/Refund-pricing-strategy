@@ -15,8 +15,8 @@ st.set_page_config(
 # Bundle data (EGP)
 # ---------------------------------------------------------------------------
 # DEFAULT_BUNDLES is only used the first time the app runs (or when you press
-# "Reset to defaults"). After that, prices live in bundle_prices.json, which
-# is created/updated from the "Update Bundle Prices" page.
+# "Reset all to defaults"). After that, prices live in bundle_prices.json, which
+# is created/updated from the "Manage Bundles" page.
 PRICES_FILE = Path(__file__).parent / "bundle_prices.json"
 
 DEFAULT_BUNDLES = {
@@ -56,7 +56,9 @@ def load_bundles():
     if PRICES_FILE.exists():
         try:
             with open(PRICES_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
+                data = json.load(f)
+            if data:
+                return data
         except (json.JSONDecodeError, OSError):
             st.warning("Could not read bundle_prices.json, using default prices.")
     return json.loads(json.dumps(DEFAULT_BUNDLES))
@@ -69,7 +71,7 @@ def save_bundles(bundles):
 
 def clear_editor_state():
     for key in list(st.session_state.keys()):
-        if key.startswith("editor_"):
+        if key.startswith(("editor_", "name_", "new_bundle_name", "confirm_")):
             del st.session_state[key]
 
 
@@ -82,73 +84,163 @@ def get_admin_password():
 
 
 # ---------------------------------------------------------------------------
-# Page: Price editor
+# Page: Manage bundles (edit / add / delete)
 # ---------------------------------------------------------------------------
-def price_editor_page(bundles):
-    st.title("⚙️ Update Bundle Prices")
-    st.markdown("Edit the base price of each item, then press **Save prices**.")
+ITEM_COLUMNS = {
+    "Item Name": st.column_config.TextColumn("Item Name"),
+    "Base Price (EGP)": st.column_config.NumberColumn(
+        "Base Price (EGP)", min_value=0.0, step=0.5, format="%.2f"
+    ),
+}
 
-    password = get_admin_password()
-    if password:
-        entered = st.text_input("Admin password", type="password")
-        if entered != password:
-            st.info("Enter the admin password to edit prices.")
-            return
 
-    if "flash" in st.session_state:
-        st.success(st.session_state.pop("flash"))
+def clean_items_df(df):
+    """Drop blank rows, validate the rest. Returns (items_dict, error_message)."""
+    items = {}
+    for _, row in df.iterrows():
+        name = row["Item Name"]
+        price = row["Base Price (EGP)"]
+        name_blank = pd.isna(name) or str(name).strip() == ""
+        price_blank = pd.isna(price)
+        if name_blank and price_blank:
+            continue  # fully empty row, ignore it
+        if name_blank:
+            return None, "Every item needs a name."
+        name = str(name).strip()
+        if price_blank:
+            return None, f"Please enter a price for '{name}'."
+        if price < 0:
+            return None, f"The price for '{name}' cannot be negative."
+        if name in items:
+            return None, f"The item name '{name}' appears more than once."
+        items[name] = float(price)
+    if not items:
+        return None, "A bundle needs at least one item."
+    return items, None
 
-    bundle_name = st.selectbox("Bundle:", options=list(bundles.keys()))
+
+def persist(bundles, message):
+    """Save to disk, clear editor state, show a message after the rerun."""
+    try:
+        save_bundles(bundles)
+    except OSError as e:
+        st.error(f"Could not save: {e}")
+        return
+    clear_editor_state()
+    st.session_state["flash"] = message
+    st.rerun()
+
+
+def edit_bundle_tab(bundles):
+    bundle_name = st.selectbox("Bundle:", options=list(bundles.keys()), key="edit_bundle_select")
     items = bundles[bundle_name]
+
+    new_name = st.text_input("Bundle name", value=bundle_name, key=f"name_{bundle_name}")
 
     df = pd.DataFrame({
         "Item Name": list(items.keys()),
         "Base Price (EGP)": list(items.values()),
     })
-
+    st.caption("Edit prices or names directly. Use the empty row at the bottom to add an item; "
+               "select a row and press Delete to remove it.")
     edited_df = st.data_editor(
         df,
         hide_index=True,
+        num_rows="dynamic",
         use_container_width=True,
-        disabled=["Item Name"],
+        column_config=ITEM_COLUMNS,
         key=f"editor_{bundle_name}",
-        column_config={
-            "Base Price (EGP)": st.column_config.NumberColumn(
-                min_value=0.0, step=0.5, format="%.2f", required=True
-            )
-        },
+    )
+    st.caption(f"Bundle total: EGP {edited_df['Base Price (EGP)'].fillna(0).sum():,.2f}")
+
+    if st.button("💾 Save changes", type="primary", key="save_edit"):
+        new_name = new_name.strip()
+        new_items, error = clean_items_df(edited_df)
+        if not new_name:
+            st.error("The bundle needs a name.")
+        elif new_name != bundle_name and new_name in bundles:
+            st.error(f"A bundle called '{new_name}' already exists.")
+        elif error:
+            st.error(error)
+        else:
+            updated = {}
+            for name, value in bundles.items():  # keep the original order
+                if name == bundle_name:
+                    updated[new_name] = new_items
+                else:
+                    updated[name] = value
+            persist(updated, f"Bundle '{new_name}' saved.")
+
+
+def add_bundle_tab(bundles):
+    st.markdown("Enter the new bundle's name and its items with their base prices.")
+    name = st.text_input("New bundle name", key="new_bundle_name")
+
+    blank = pd.DataFrame({
+        "Item Name": ["", "", ""],
+        "Base Price (EGP)": [float("nan")] * 3,
+    })
+    edited_df = st.data_editor(
+        blank,
+        hide_index=True,
+        num_rows="dynamic",
+        use_container_width=True,
+        column_config=ITEM_COLUMNS,
+        key="editor_new_bundle",
     )
 
-    st.caption(f"Current bundle total: EGP {edited_df['Base Price (EGP)'].sum():,.2f}")
-
-    col1, col2 = st.columns(2)
-
-    if col1.button("💾 Save prices", type="primary"):
-        if edited_df["Base Price (EGP)"].isna().any() or (edited_df["Base Price (EGP)"] < 0).any():
-            st.error("All prices must be filled in and cannot be negative.")
+    if st.button("➕ Add bundle", type="primary", key="save_new"):
+        name = name.strip()
+        items, error = clean_items_df(edited_df)
+        if not name:
+            st.error("Please enter a bundle name.")
+        elif name in bundles:
+            st.error(f"A bundle called '{name}' already exists. Use the Edit tab to change it.")
+        elif error:
+            st.error(error)
         else:
-            bundles[bundle_name] = {
-                row["Item Name"]: float(row["Base Price (EGP)"])
-                for _, row in edited_df.iterrows()
-            }
-            try:
-                save_bundles(bundles)
-            except OSError as e:
-                st.error(f"Could not save prices: {e}")
-            else:
-                clear_editor_state()
-                st.session_state["flash"] = f"Prices for '{bundle_name}' saved."
-                st.rerun()
+            updated = dict(bundles)
+            updated[name] = items
+            persist(updated, f"Bundle '{name}' added.")
 
-    if col2.button("↩️ Reset all to defaults"):
-        try:
-            save_bundles(DEFAULT_BUNDLES)
-        except OSError as e:
-            st.error(f"Could not reset prices: {e}")
-        else:
-            clear_editor_state()
-            st.session_state["flash"] = "All bundle prices were reset to the defaults."
-            st.rerun()
+
+def delete_bundle_tab(bundles):
+    st.markdown("**Delete a bundle**")
+    bundle_name = st.selectbox("Bundle to delete:", options=list(bundles.keys()), key="delete_bundle_select")
+    confirm = st.checkbox(f"Yes, permanently delete '{bundle_name}'", key="confirm_delete")
+    if st.button("🗑️ Delete bundle", disabled=not confirm or len(bundles) <= 1):
+        updated = {k: v for k, v in bundles.items() if k != bundle_name}
+        persist(updated, f"Bundle '{bundle_name}' deleted.")
+    if len(bundles) <= 1:
+        st.caption("The last remaining bundle can't be deleted.")
+
+    st.markdown("---")
+    st.markdown("**Reset everything**")
+    confirm_reset = st.checkbox("Yes, restore the original bundles and prices", key="confirm_reset")
+    if st.button("↩️ Reset all to defaults", disabled=not confirm_reset):
+        persist(json.loads(json.dumps(DEFAULT_BUNDLES)), "All bundles were reset to the defaults.")
+
+
+def manage_bundles_page(bundles):
+    st.title("⚙️ Manage Bundles")
+
+    password = get_admin_password()
+    if password:
+        entered = st.text_input("Admin password", type="password")
+        if entered != password:
+            st.info("Enter the admin password to manage bundles.")
+            return
+
+    if "flash" in st.session_state:
+        st.success(st.session_state.pop("flash"))
+
+    tab_edit, tab_add, tab_delete = st.tabs(["✏️ Edit bundle", "➕ Add new bundle", "🗑️ Delete / Reset"])
+    with tab_edit:
+        edit_bundle_tab(bundles)
+    with tab_add:
+        add_bundle_tab(bundles)
+    with tab_delete:
+        delete_bundle_tab(bundles)
 
 
 # ---------------------------------------------------------------------------
@@ -258,10 +350,10 @@ def calculator_page(BUNDLES):
 # ---------------------------------------------------------------------------
 # Navigation
 # ---------------------------------------------------------------------------
-page = st.sidebar.radio("Menu", ["Refund Calculator", "Update Bundle Prices"])
+page = st.sidebar.radio("Menu", ["Refund Calculator", "Manage Bundles"])
 bundles = load_bundles()
 
 if page == "Refund Calculator":
     calculator_page(bundles)
 else:
-    price_editor_page(bundles)
+    manage_bundles_page(bundles)
